@@ -95,6 +95,15 @@ Service Worker 파일은 `/astro-app/OneSignalSDKWorker.js`, scope는 `/astro-ap
 - 이벤트 알림은 결정적인 UUID `idempotency_key`를 사용해 같은 이벤트의 재시도/중복 발송을 줄인다.
 - 한 번의 이벤트 감시 실행에서 최대 3개 묶음까지만 발송한다.
 
+### 구독 발견 실패 시 세그먼트 폴백
+
+구독 발견은 발송을 더 정확하게 하기 위한 최적화일 뿐이며, 실패해도 푸시를 미루거나 워크플로를 깨뜨리지 않는다.
+
+- Export CSV 요청이 실패하거나(`400 already running another CSV export` 포함), 파일 다운로드가 404/403이면 5초 간격으로 **최대 45초**만 재시도한다(이전에는 분 단위로 늘어졌다).
+- 그래도 읽지 못하면 `included_segments: ["Subscribed Users"]` + `target_channel: "push"`로 즉시 발송한다. OneSignal은 한 요청에 하나의 타기팅만 허용하므로 이때 `include_subscription_ids`는 페이로드에서 제거한다.
+- 발견 결과가 0건이어도 같은 세그먼트로 발송하고, 어느 경로로 나갔는지 Actions 로그에 남긴다.
+- 회귀 방지 테스트: `tests/test_onesignal_export_fallback.py` (`python -m pytest -q tests/test_onesignal_export_fallback.py`)
+
 ## 10. 수동 테스트
 
 GitHub → Actions에서 다음을 수동 실행할 수 있다.
