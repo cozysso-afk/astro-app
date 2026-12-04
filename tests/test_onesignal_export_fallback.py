@@ -10,6 +10,8 @@ import gzip
 import importlib
 import io
 import sys
+import threading
+import time
 import types
 import urllib.error
 from pathlib import Path
@@ -95,7 +97,7 @@ def test_export_file_404_is_polled_for_a_short_budget_then_gives_up(monkeypatch)
     assert "404" in str(excinfo.value)
     # 5 s steps inside a 45 s budget: the push is not held for minutes any more.
     assert clock.now - started == sender.EXPORT_MAX_WAIT_SECONDS
-    assert len(calls) == sender.EXPORT_MAX_WAIT_SECONDS // sender.EXPORT_POLL_INTERVAL_SECONDS + 1
+    assert len(calls) == sender.EXPORT_MAX_WAIT_SECONDS // sender.EXPORT_POLL_INTERVAL_SECONDS
     assert sender.EXPORT_MAX_WAIT_SECONDS <= 45
 
 
@@ -110,6 +112,83 @@ def test_export_file_403_also_gives_up_within_the_same_budget(monkeypatch):
     with pytest.raises(sender.SubscriptionExportUnavailable):
         sender._download_export_rows(EXPORT_URL)
     assert clock.now - started <= 45
+
+
+def test_expired_budget_does_not_start_a_download(monkeypatch):
+    _install_clock(monkeypatch)
+    calls = []
+    _install_urlopen(monkeypatch, blob=b"id\nsub-web\n", calls=calls)
+
+    with pytest.raises(sender.SubscriptionExportUnavailable):
+        sender._download_export_rows(EXPORT_URL, max_wait_seconds=0)
+    assert calls == []
+
+
+def test_final_request_timeout_uses_only_remaining_budget(monkeypatch):
+    clock = _install_clock(monkeypatch)
+    started = clock.now
+    calls = []
+
+    def _open(url, timeout):
+        calls.append((clock.now - started, timeout))
+        if len(calls) == 1:
+            clock.now += 38
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        clock.now += timeout
+        raise TimeoutError("last request timed out")
+
+    monkeypatch.setattr(sender.urllib.request, "urlopen", _open)
+    with pytest.raises(sender.SubscriptionExportUnavailable):
+        sender._download_export_rows(EXPORT_URL)
+
+    assert calls == [(0, 45), (43, 2)]
+    assert clock.now - started == 45
+
+
+def test_late_success_is_not_accepted(monkeypatch):
+    clock = _install_clock(monkeypatch)
+
+    def _open(url, timeout):
+        clock.now += timeout + 1
+        return _FakeResponse(b"id\nsub-web\n")
+
+    monkeypatch.setattr(sender.urllib.request, "urlopen", _open)
+    with pytest.raises(sender.SubscriptionExportUnavailable):
+        sender._download_export_rows(EXPORT_URL)
+
+
+def test_stalled_response_body_does_not_hold_up_fallback(monkeypatch):
+    reading = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    calls = []
+
+    class _StalledResponse(_FakeResponse):
+        def read(self):
+            reading.set()
+            release.wait(timeout=5)
+            return super().read()
+
+        def __exit__(self, *exc_info):
+            finished.set()
+            return False
+
+    def _open(url, timeout):
+        calls.append(timeout)
+        return _StalledResponse(b"id\nsub-web\n")
+
+    monkeypatch.setattr(sender.urllib.request, "urlopen", _open)
+    started = time.monotonic()
+    try:
+        with pytest.raises(sender.SubscriptionExportUnavailable):
+            sender._download_export_rows(EXPORT_URL, max_wait_seconds=0.1)
+        assert reading.is_set()
+        assert not finished.is_set()
+        assert len(calls) == 1
+        assert time.monotonic() - started < 1
+    finally:
+        release.set()
+        assert finished.wait(timeout=2)
 
 
 def test_unexpected_export_status_stops_immediately(monkeypatch):
@@ -139,6 +218,23 @@ def test_export_rows_are_read_and_gzip_decoded(monkeypatch):
     rows = sender._download_export_rows(EXPORT_URL)
 
     assert [row["id"] for row in rows] == ["sub-web", "sub-ios", "sub-off"]
+
+
+def test_export_becomes_available_before_deadline(monkeypatch):
+    clock = _install_clock(monkeypatch)
+    started = clock.now
+    calls = []
+
+    def _open(url, timeout):
+        calls.append(timeout)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        return _FakeResponse(b"id\nsub-web\n")
+
+    monkeypatch.setattr(sender.urllib.request, "urlopen", _open)
+    assert sender._download_export_rows(EXPORT_URL) == [{"id": "sub-web"}]
+    assert calls == [45, 40]
+    assert clock.now - started == 5
 
 
 def test_export_request_error_already_running_export_raises_unavailable(monkeypatch):
@@ -280,7 +376,7 @@ def test_alert_sender_uses_subscription_ids_when_available(alert_module, monkeyp
     assert "included_segments" not in payload
 
 
-def test_alert_script_falls_back_instead_of_exiting_when_export_fails(alert_module, monkeypatch):
+def test_alert_script_falls_back_instead_of_exiting_when_export_fails(alert_module, monkeypatch, capsys):
     monkeypatch.setenv("ONESIGNAL_APP_ID", "app-id")
     monkeypatch.setenv("ONESIGNAL_APP_API_KEY", "api-key")
     monkeypatch.setenv("ASTRO_APP_PIN", "0000")
@@ -299,7 +395,7 @@ def test_alert_script_falls_back_instead_of_exiting_when_export_fails(alert_modu
     monkeypatch.setattr(
         alert_module,
         "_active_web_subscription_ids",
-        lambda *args: (_ for _ in ()).throw(alert_module.SubscriptionExportUnavailable("HTTP 404")),
+        lambda *args: (_ for _ in ()).throw(sender.SubscriptionExportUnavailable("HTTP 404")),
     )
     sent = []
     monkeypatch.setattr(
@@ -312,3 +408,7 @@ def test_alert_script_falls_back_instead_of_exiting_when_export_fails(alert_modu
     assert len(sent) == 1
     assert sent[0]["included_segments"] == ["Subscribed Users"]
     assert "include_subscription_ids" not in sent[0]
+    stderr = capsys.readouterr().err
+    assert "SubscriptionExportUnavailable: HTTP 404" in stderr
+    assert "AttributeError" not in stderr
+

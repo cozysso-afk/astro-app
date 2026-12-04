@@ -99,7 +99,8 @@ Service Worker 파일은 `/astro-app/OneSignalSDKWorker.js`, scope는 `/astro-ap
 
 구독 발견은 발송을 더 정확하게 하기 위한 최적화일 뿐이며, 실패해도 푸시를 미루거나 워크플로를 깨뜨리지 않는다.
 
-- Export CSV 요청이 실패하거나(`400 already running another CSV export` 포함), 파일 다운로드가 404/403이면 5초 간격으로 **최대 45초**만 재시도한다(이전에는 분 단위로 늘어졌다).
+- Export 생성 요청이 실패하면(`400 already running another CSV export` 포함) 바로 세그먼트로 전환한다. 생성 요청의 네트워크 타임아웃은 30초다.
+- CSV 다운로드·해석은 별도로 **총 45초**까지만 기다린다. 404/403 등 일시 오류는 남은 시간 안에서 5초 간격으로 재시도하며, 시간이 끝나면 새 요청을 시작하지 않는다. 응답 본문 읽기가 멈춰도 발송 경로는 45초 뒤 세그먼트로 전환한다.
 - 그래도 읽지 못하면 `included_segments: ["Subscribed Users"]` + `target_channel: "push"`로 즉시 발송한다. OneSignal은 한 요청에 하나의 타기팅만 허용하므로 이때 `include_subscription_ids`는 페이로드에서 제거한다.
 - 발견 결과가 0건이어도 같은 세그먼트로 발송하고, 어느 경로로 나갔는지 Actions 로그에 남긴다.
 - 회귀 방지 테스트: `tests/test_onesignal_export_fallback.py` (`python -m pytest -q tests/test_onesignal_export_fallback.py`)
@@ -121,3 +122,4 @@ GitHub → Actions에서 다음을 수동 실행할 수 있다.
 - 저장함 JSON 백업에는 생성한 운세와 AI 해설, 선택적으로 기록한 실제 결과 데이터가 들어갈 수 있으므로 개인 파일처럼 보관한다.
 - 백업 파일에는 Gemini API Key, OneSignal API Key, 앱 PIN을 넣지 않는다.
 - 비밀값을 Issue, README, 소스코드, 커밋 메시지에 붙여 넣지 않는다.
+

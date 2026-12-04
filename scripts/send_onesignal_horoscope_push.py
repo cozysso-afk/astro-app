@@ -8,6 +8,8 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from queue import Empty, Queue
+from threading import Thread
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -133,24 +135,55 @@ def _notification_succeeded(status: int, data) -> bool:
     return bool(str(data.get("id") or "").strip())
 
 
-def _download_export_rows(csv_url: str, max_wait_seconds: float = EXPORT_MAX_WAIT_SECONDS):
-    # Keep the whole discovery inside a bounded budget instead of retrying for minutes:
-    # an unpublished export file (404) is polled for up to ~45 s in 5 s steps, then we give up
-    # so the caller can send straight away through the Subscribed Users segment.
-    deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
-    last_error = None
-    attempts = 0
-    while True:
-        attempts += 1
+def _export_rows_before_deadline(csv_url: str, deadline: float):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SubscriptionExportUnavailable("OneSignal export download deadline reached")
+    outcome = Queue(maxsize=1)
+
+    def read_export():
         try:
-            request_timeout = max(5.0, min(45.0, deadline - time.monotonic()))
+            request_timeout = min(45.0, deadline - time.monotonic())
+            if request_timeout <= 0:
+                raise SubscriptionExportUnavailable("OneSignal export download deadline reached")
             with urllib.request.urlopen(csv_url, timeout=request_timeout) as response:
                 blob = response.read()
             try:
                 text = gzip.decompress(blob).decode("utf-8-sig", errors="replace")
             except OSError:
                 text = blob.decode("utf-8-sig", errors="replace")
-            return list(csv.DictReader(io.StringIO(text)))
+            outcome.put((True, list(csv.DictReader(io.StringIO(text)))))
+        except Exception as exc:
+            outcome.put((False, exc))
+
+    # urllib's timeout limits individual socket operations, not the complete read.
+    # A daemon lets the sender fall back even if DNS, a slow body, or parsing stalls.
+    # This worker only reads the export; it never sends notifications.
+    Thread(target=read_export, daemon=True).start()
+    try:
+        succeeded, result = outcome.get(timeout=max(0.0, deadline - time.monotonic()))
+    except Empty:
+        raise SubscriptionExportUnavailable("OneSignal export download deadline reached") from None
+    if not succeeded:
+        raise result
+    if time.monotonic() >= deadline:
+        raise SubscriptionExportUnavailable("OneSignal export download deadline reached")
+    return result
+
+
+def _download_export_rows(csv_url: str, max_wait_seconds: float = EXPORT_MAX_WAIT_SECONDS):
+    # This budget covers the CSV download and parsing, after the export-creation request.
+    deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
+    last_error = "download deadline reached"
+    attempts = 0
+    while True:
+        if time.monotonic() >= deadline:
+            break
+        attempts += 1
+        try:
+            return _export_rows_before_deadline(csv_url, deadline)
+        except SubscriptionExportUnavailable:
+            raise
         except urllib.error.HTTPError as exc:
             last_error = f"HTTP Error {exc.code}: {exc.reason}"
             retryable = exc.code in EXPORT_RETRYABLE_STATUS
@@ -160,10 +193,11 @@ def _download_export_rows(csv_url: str, max_wait_seconds: float = EXPORT_MAX_WAI
 
         remaining = deadline - time.monotonic()
         if not retryable or remaining <= 0:
-            raise SubscriptionExportUnavailable(
-                f"Could not download OneSignal subscription export in {attempts} attempt(s): {last_error}"
-            )
+            break
         time.sleep(min(EXPORT_POLL_INTERVAL_SECONDS, remaining))
+    raise SubscriptionExportUnavailable(
+        f"Could not download OneSignal subscription export in {attempts} attempt(s): {last_error}"
+    )
 
 
 def _active_web_subscription_ids(app_id: str, api_key: str):
@@ -306,3 +340,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
