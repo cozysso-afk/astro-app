@@ -8,6 +8,8 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
+from queue import Empty, Queue
+from threading import Thread
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
@@ -17,6 +19,19 @@ ONESIGNAL_EXPORT_ENDPOINT = "https://api.onesignal.com/players/csv_export"
 LAUNCHER_URL = "https://astro-app-web-ten.vercel.app/"
 WEB_PUSH_DEVICE_TYPES = {5, 7, 17}  # ChromePush / SafariPush variants
 VALID_KINDS = {"daily", "weekly", "monthly"}
+
+# Subscription-export discovery is best effort. When the export cannot be read we still send
+# the message through the default OneSignal segment so the push goes out without a long wait.
+FALLBACK_SEGMENT = "Subscribed Users"
+EXPORT_MAX_WAIT_SECONDS = 45
+EXPORT_POLL_INTERVAL_SECONDS = 5
+# 404/403 usually mean the freshly requested export file is not published yet, 400 means another
+# export is still running, 429/5xx are upstream hiccups: all worth a short bounded wait.
+EXPORT_RETRYABLE_STATUS = {400, 403, 404, 409, 425, 429, 500, 502, 503, 504}
+
+
+class SubscriptionExportUnavailable(RuntimeError):
+    """Subscription discovery failed; callers should fall back to FALLBACK_SEGMENT."""
 
 SCHEDULE_TO_KIND = {
     "0 23 * * *": "daily",   # 08:00 KST
@@ -120,22 +135,69 @@ def _notification_succeeded(status: int, data) -> bool:
     return bool(str(data.get("id") or "").strip())
 
 
-def _download_export_rows(csv_url: str):
-    last_error = None
-    for attempt in range(6):
+def _export_rows_before_deadline(csv_url: str, deadline: float):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SubscriptionExportUnavailable("OneSignal export download deadline reached")
+    outcome = Queue(maxsize=1)
+
+    def read_export():
         try:
-            with urllib.request.urlopen(csv_url, timeout=45) as response:
+            request_timeout = min(45.0, deadline - time.monotonic())
+            if request_timeout <= 0:
+                raise SubscriptionExportUnavailable("OneSignal export download deadline reached")
+            with urllib.request.urlopen(csv_url, timeout=request_timeout) as response:
                 blob = response.read()
             try:
                 text = gzip.decompress(blob).decode("utf-8-sig", errors="replace")
             except OSError:
                 text = blob.decode("utf-8-sig", errors="replace")
-            return list(csv.DictReader(io.StringIO(text)))
+            outcome.put((True, list(csv.DictReader(io.StringIO(text)))))
         except Exception as exc:
-            last_error = exc
-            if attempt < 5:
-                time.sleep(2 + attempt)
-    raise RuntimeError(f"Could not download OneSignal subscription export: {last_error}")
+            outcome.put((False, exc))
+
+    # urllib's timeout limits individual socket operations, not the complete read.
+    # A daemon lets the sender fall back even if DNS, a slow body, or parsing stalls.
+    # This worker only reads the export; it never sends notifications.
+    Thread(target=read_export, daemon=True).start()
+    try:
+        succeeded, result = outcome.get(timeout=max(0.0, deadline - time.monotonic()))
+    except Empty:
+        raise SubscriptionExportUnavailable("OneSignal export download deadline reached") from None
+    if not succeeded:
+        raise result
+    if time.monotonic() >= deadline:
+        raise SubscriptionExportUnavailable("OneSignal export download deadline reached")
+    return result
+
+
+def _download_export_rows(csv_url: str, max_wait_seconds: float = EXPORT_MAX_WAIT_SECONDS):
+    # This budget covers the CSV download and parsing, after the export-creation request.
+    deadline = time.monotonic() + max(0.0, float(max_wait_seconds))
+    last_error = "download deadline reached"
+    attempts = 0
+    while True:
+        if time.monotonic() >= deadline:
+            break
+        attempts += 1
+        try:
+            return _export_rows_before_deadline(csv_url, deadline)
+        except SubscriptionExportUnavailable:
+            raise
+        except urllib.error.HTTPError as exc:
+            last_error = f"HTTP Error {exc.code}: {exc.reason}"
+            retryable = exc.code in EXPORT_RETRYABLE_STATUS
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            retryable = True
+
+        remaining = deadline - time.monotonic()
+        if not retryable or remaining <= 0:
+            break
+        time.sleep(min(EXPORT_POLL_INTERVAL_SECONDS, remaining))
+    raise SubscriptionExportUnavailable(
+        f"Could not download OneSignal subscription export in {attempts} attempt(s): {last_error}"
+    )
 
 
 def _active_web_subscription_ids(app_id: str, api_key: str):
@@ -147,10 +209,16 @@ def _active_web_subscription_ids(app_id: str, api_key: str):
         api_key,
         method="POST",
         payload={"extra_fields": ["notification_types"]},
-        timeout=60,
+        timeout=30,
     )
     if not (200 <= status < 300) or not isinstance(data, dict) or not data.get("csv_file_url"):
-        raise RuntimeError(f"OneSignal subscription export failed (HTTP {status})")
+        detail = ""
+        if isinstance(data, dict):
+            reason = data.get("errors") or data.get("error") or data.get("raw")
+            if reason:
+                detail = ": " + str(reason)[:200]
+        # Includes `400 already running another CSV export` and any auth/plan refusal.
+        raise SubscriptionExportUnavailable(f"OneSignal subscription export request failed (HTTP {status}){detail}")
 
     rows = _download_export_rows(str(data["csv_file_url"]))
     active = []
@@ -192,6 +260,19 @@ def _base_payload(app_id: str, message, kind: str):
     }
 
 
+def _apply_audience(payload, subscription_ids):
+    # OneSignal accepts exactly one targeting method per request: include_subscription_ids and
+    # included_segments are mutually exclusive, so the fallback segment replaces the ids.
+    ids = [str(value).strip() for value in (subscription_ids or []) if str(value).strip()]
+    if ids:
+        payload.pop("included_segments", None)
+        payload["include_subscription_ids"] = ids
+    else:
+        payload.pop("include_subscription_ids", None)
+        payload["included_segments"] = [FALLBACK_SEGMENT]
+    return payload
+
+
 def _send_payload(api_key: str, payload):
     status, data = _request_json(
         ONESIGNAL_ENDPOINT,
@@ -228,24 +309,35 @@ def main():
     try:
         subscription_ids = _active_web_subscription_ids(app_id, api_key)
     except Exception as exc:
-        print(f"OneSignal subscription discovery failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
+        # Discovery is only an optimisation: send now through the default segment instead of
+        # holding the scheduled push back (or failing the workflow) while the export is unreadable.
+        subscription_ids = []
+        print(
+            f"OneSignal subscription discovery unavailable ({type(exc).__name__}: {exc}); "
+            f"falling back to the '{FALLBACK_SEGMENT}' segment.",
+            file=sys.stderr,
+        )
+    else:
+        print(f"Active OneSignal web push subscriptions discovered: {len(subscription_ids)}")
+        if not subscription_ids:
+            print(
+                f"No active web push subscription was discovered; using the '{FALLBACK_SEGMENT}' segment.",
+                file=sys.stderr,
+            )
 
-    print(f"Active OneSignal web push subscriptions discovered: {len(subscription_ids)}")
-    if not subscription_ids:
-        print("No active web push subscription is currently messageable. Re-open the installed home-screen app and re-enable notifications.", file=sys.stderr)
-        return 1
-
-    payload = _base_payload(app_id, message, kind)
-    payload["include_subscription_ids"] = subscription_ids
+    payload = _apply_audience(_base_payload(app_id, message, kind), subscription_ids)
     status, data = _send_payload(api_key, payload)
     if not _notification_succeeded(status, data):
-        print("OneSignal direct subscription push was not accepted as deliverable.", file=sys.stderr)
+        print("OneSignal push was not accepted as deliverable.", file=sys.stderr)
         return 1
 
-    print(f"OneSignal push accepted for {len(subscription_ids)} active web subscription(s).")
+    if subscription_ids:
+        print(f"OneSignal push accepted for {len(subscription_ids)} active web subscription(s).")
+    else:
+        print(f"OneSignal push accepted for the '{FALLBACK_SEGMENT}' segment.")
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

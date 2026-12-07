@@ -12,7 +12,13 @@ import swisseph as swe
 from playwright.sync_api import sync_playwright
 
 from prewarm_streamlit_horoscope import APP_URL, all_scopes, body_text, login_if_needed, maybe_wake_streamlit
-from send_onesignal_horoscope_push import _active_web_subscription_ids, _notification_succeeded, _send_payload
+from send_onesignal_horoscope_push import (
+    FALLBACK_SEGMENT,
+    _active_web_subscription_ids,
+    _apply_audience,
+    _notification_succeeded,
+    _send_payload,
+)
 
 KST = ZoneInfo("Asia/Seoul")
 UTC = timezone.utc
@@ -282,9 +288,11 @@ def send_notification(app_id,api_key,subscription_ids,title,body,event_id,kind):
         "contents":{"en":body},
         "url":_push_url(kind),
         "data":{"astro_kind":kind,"astro_alert":True},
-        "include_subscription_ids":subscription_ids,
         "idempotency_key":_idempotency_key(event_id),
     }
+    # Subscription ids when discovery worked, otherwise the default segment. OneSignal rejects a
+    # request that carries both targetings, so `_apply_audience` keeps exactly one.
+    _apply_audience(payload,subscription_ids)
     status,data=_send_payload(api_key,payload)
     if not _notification_succeeded(status,data):
         raise RuntimeError(f"OneSignal alert was not accepted as deliverable (HTTP {status})")
@@ -381,11 +389,15 @@ def main():
         print("No meaningful astrology alert today; no push sent.")
         return 0
 
-    subscription_ids=_active_web_subscription_ids(app_id,api_key)
-    print(f"Active OneSignal web push subscriptions discovered: {len(subscription_ids)}")
+    try:
+        subscription_ids=_active_web_subscription_ids(app_id,api_key)
+    except Exception as exc:
+        subscription_ids=[]
+        print(f"OneSignal subscription discovery unavailable ({type(exc).__name__}: {exc}); falling back to the '{FALLBACK_SEGMENT}' segment.",file=sys.stderr)
+    else:
+        print(f"Active OneSignal web push subscriptions discovered: {len(subscription_ids)}")
     if not subscription_ids:
-        print("No active web push subscriptions are messageable.",file=sys.stderr)
-        return 1
+        print(f"Delivering alerts to the '{FALLBACK_SEGMENT}' segment instead of individual subscriptions.",file=sys.stderr)
 
     for title,body,event_id,kind in notifications[:3]:
         send_notification(app_id,api_key,subscription_ids,title,body,event_id,kind)
