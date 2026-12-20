@@ -184,28 +184,17 @@ def login_if_needed(page, pin: str):
 
 
 def wait_for_report(page, kind: str):
-    if kind == "daily":
-        markers = [
-            "최초 생성 사용량",
-            "Gemini API 재호출 0회",
-            "같은 계산값의 AI 해설",
-            "오늘의 AI 정밀 해설",
-        ]
-        timeout_seconds = 220
-    else:
-        markers = [
-            "AI PERIOD DEEP INTERPRETATION",
-            "저장된 기간 AI 해설 사용",
-            "이 기간의 새 AI 해설을 저장했어",
-            "기간 AI 심층 해설",
-        ]
-        timeout_seconds = 330 if kind == "monthly" else 240
-
+    prefix = f"ASTRO_PREWARM_{kind}_"
+    timeout_seconds = {"daily":220, "weekly":240, "monthly":330}[kind]
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:
         combined = "\n".join(body_text(scope, timeout=2500) for scope in all_scopes(page))
-        if any(marker in combined for marker in markers):
+        if prefix + "ready." in combined:
             return True
+        for code in ("wrong_period", "missing_key", "400", "401", "403", "404", "429", "500", "502", "503", "504", "TimeoutError", "invalid_output", "JSONDecodeError", "failed"):
+            if prefix + code + "." in combined:
+                print(f"PREWARM_REPORT_ERROR code={code}", file=sys.stderr)
+                raise RuntimeError("Report not generated")
         if "GEMINI_API_KEY" in combined and ("설정되지" in combined or "확인해" in combined):
             raise RuntimeError("Streamlit app reports a missing GEMINI_API_KEY")
         if "PIN이 맞지 않습니다" in combined:
