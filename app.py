@@ -2831,8 +2831,54 @@ def _decode_ai_browser_cache(raw_value):
         return None
 
 
+class _ReportFailure(Exception):
+    """Keep unsuccessful results outside Streamlit's long-lived cache."""
+
+
+def _require_report(result):
+    if not result or not result.get("ok") or not result.get("data"):
+        raise _ReportFailure(result or {"ok":False})
+    return result
+
+
+def _prewarming():
+    return str(st.query_params.get("automation", "")).strip() == "1" and st.query_params.get("push_kind") in ("daily", "weekly", "monthly")
+
+
+def _report_status(kind, result, start):
+    if not _prewarming() or kind != st.query_params.get("push_kind"):
+        return
+    target = (st.query_params.get("push_date") if kind != "monthly" else
+              f"{start.year}-{start.month}" if (str(start.year), str(start.month)) == (st.query_params.get("push_year"), st.query_params.get("push_month")) else None)
+    actual = start.isoformat() if kind != "monthly" else f"{start.year}-{start.month}"
+    result = result or {}
+    error = result.get("fallback_error") or result
+    code = str(error.get("error_code", ""))
+    status = "failed"
+    if actual != target:
+        status = "wrong_period"
+    elif result.get("ok") and result.get("data"):
+        status = "ready"
+    elif result.get("missing_key"):
+        status = "missing_key"
+    elif code in {"400","401","403","404","429","500","502","503","504","TimeoutError","invalid_output","JSONDecodeError"}:
+        status = code
+    st.caption(f"ASTRO_PREWARM_{kind}_{status}.")
+
+
 @st.cache_data(ttl=AI_BROWSER_CACHE_TTL_SECONDS, show_spinner=False)
+def _success_cached_ai_daily_interpretation(payload_json, preferred_model, thinking_level, key_fingerprint):
+    return _require_report(_generate_cached_ai_daily_interpretation(payload_json, preferred_model, thinking_level, key_fingerprint))
+
+
 def cached_ai_daily_interpretation(payload_json, preferred_model, thinking_level, key_fingerprint):
+    try:
+        return _success_cached_ai_daily_interpretation(payload_json, preferred_model, thinking_level, key_fingerprint)
+    except _ReportFailure as failure:
+        return failure.args[0]
+
+
+def _generate_cached_ai_daily_interpretation(payload_json, preferred_model, thinking_level, key_fingerprint):
     # key_fingerprint는 캐시 무효화용. 실제 키는 payload/캐시에 넣지 않는다.
     api_key=_ai_api_key()
     if not api_key:
@@ -2890,7 +2936,7 @@ def get_ai_daily_interpretation(payload, preferred_model=None):
     cache_id=_ai_browser_cache_id(payload_json,model,thinking_level,key_fp)
 
     # 1순위: 이 기기 브라우저 캐시. Streamlit Cloud 재시작/절전 후에도 남는다.
-    if streamlit_js_eval is not None:
+    if streamlit_js_eval is not None and not _prewarming():
         raw_cache=_read_ai_browser_cache(cache_id)
         wait_key=f"_astro_ai_cache_wait_{cache_id}"
         if raw_cache is None:
@@ -2918,7 +2964,8 @@ def get_ai_daily_interpretation(payload, preferred_model=None):
             "date":str(payload.get("date") or ""),
             "label":str(payload.get("date") or "일일 운세"),
         }
-        _write_ai_browser_cache(cache_id,result)
+        if not _prewarming():
+            _write_ai_browser_cache(cache_id,result)
     return result
 
 
@@ -3294,7 +3341,7 @@ def _call_gemini_period_once(payload_json,model_name,thinking_level,api_key):
         obj=json.loads(response_text)
         valid=_validate_ai_period_output(obj)
         if not valid:
-            return {"ok":False,"error":"기간형 AI 응답 구조를 검증하지 못했어.","model":model_name}
+            return {"ok":False,"error_code":"invalid_output","error":"기간형 AI 응답 구조를 검증하지 못했어.","model":model_name}
         usage=_gemini_usage_summary(raw,model_name)
         return {"ok":True,"data":valid,"model":model_name,"usage":usage,"period_ai_version":PERIOD_AI_INTERPRETER_VERSION}
     except urllib.error.HTTPError as exc:
@@ -3304,11 +3351,22 @@ def _call_gemini_period_once(payload_json,model_name,thinking_level,api_key):
             detail=str(exc)
         return {"ok":False,"error":f"Gemini HTTP {getattr(exc,'code','?')} · {detail}","error_code":getattr(exc,"code",None),"model":model_name}
     except Exception as exc:
-        return {"ok":False,"error":f"기간형 AI 호출 실패: {type(exc).__name__}: {exc}","model":model_name}
+        return {"ok":False,"error_code":type(exc).__name__,"error":f"기간형 AI 호출 실패: {type(exc).__name__}: {exc}","model":model_name}
 
 
 @st.cache_data(ttl=30*86400,show_spinner=False)
+def _success_cached_ai_period_interpretation(payload_json,preferred_model,thinking_level,key_fingerprint):
+    return _require_report(_generate_cached_ai_period_interpretation(payload_json,preferred_model,thinking_level,key_fingerprint))
+
+
 def cached_ai_period_interpretation(payload_json,preferred_model,thinking_level,key_fingerprint):
+    try:
+        return _success_cached_ai_period_interpretation(payload_json,preferred_model,thinking_level,key_fingerprint)
+    except _ReportFailure as failure:
+        return failure.args[0]
+
+
+def _generate_cached_ai_period_interpretation(payload_json,preferred_model,thinking_level,key_fingerprint):
     api_key=_ai_api_key()
     if not api_key:
         return {"ok":False,"missing_key":True,"error":"GEMINI_API_KEY가 설정되지 않았어."}
@@ -3438,7 +3496,7 @@ def get_ai_period_interpretation(kind,start_date,end_date,rows,preferred_model=N
     payload_json=json.dumps(payload,ensure_ascii=False,separators=(",",":"),sort_keys=True)
     payload_hash=hashlib.sha256(payload_json.encode("utf-8")).hexdigest()[:24]
 
-    if streamlit_js_eval is not None:
+    if streamlit_js_eval is not None and not _prewarming():
         raw=_read_period_ai_cache(kind,start_date,end_date,payload_hash,model,thinking_level)
         wait_key=f"_period_ai_cache_wait_{kind}_{start_date}_{payload_hash}_{model}_{thinking_level}"
         if raw is None:
@@ -3470,7 +3528,8 @@ def get_ai_period_interpretation(kind,start_date,end_date,rows,preferred_model=N
             "start":start_date.isoformat(),
             "end":end_date.isoformat(),
         }
-        _write_period_ai_cache(kind,start_date,end_date,payload_hash,model,thinking_level,result)
+        if not _prewarming():
+            _write_period_ai_cache(kind,start_date,end_date,payload_hash,model,thinking_level,result)
     return result
 
 
@@ -5669,6 +5728,7 @@ if main_view=="오늘":
     with st.spinner(f"✨ {AI_SUPPORTED_MODELS[selected_ai_model]}가 계산 근거를 종합 해석하는 중..."):
         ai_result=get_ai_daily_interpretation(ai_payload,selected_ai_model)
 
+    _report_status("daily",ai_result,query_date)
     if ai_result and ai_result.get("cache_waiting"):
         st.caption("⚡ 이 기기에 저장된 AI 해설이 있는지 확인하는 중...")
         ai_data={}
@@ -5745,6 +5805,7 @@ elif main_view=="주간":
     )
     with st.spinner(f"✨ {AI_SUPPORTED_MODELS[weekly_ai_model]}가 7일 계산값을 종합하는 중..."):
         weekly_ai_result=get_ai_period_interpretation("weekly",query_date,week_end,week_rows,weekly_ai_model)
+    _report_status("weekly",weekly_ai_result,query_date)
     if weekly_ai_result and weekly_ai_result.get("cache_waiting"):
         st.caption("⚡ 이 기기에 저장된 주간 AI 해설이 있는지 확인하는 중...")
     else:
@@ -5814,6 +5875,7 @@ elif main_view=="월간":
         )
         with st.spinner(f"✨ {AI_SUPPORTED_MODELS[monthly_ai_model]}가 한 달 계산값을 종합하는 중..."):
             monthly_ai_result=get_ai_period_interpretation("monthly",month_first,month_last,month_rows,monthly_ai_model)
+        _report_status("monthly",monthly_ai_result,month_first)
         if monthly_ai_result and monthly_ai_result.get("cache_waiting"):
             st.caption("⚡ 이 기기에 저장된 월간 AI 해설이 있는지 확인하는 중...")
         else:
